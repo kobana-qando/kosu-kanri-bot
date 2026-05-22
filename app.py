@@ -21,6 +21,14 @@ KOSU_DB_ID = os.environ["KOSU_DB_ID"]
 MEMBER_DB_ID = os.environ["MEMBER_DB_ID"]
 PROJECT_DB_ID = os.environ["PROJECT_DB_ID"]
 
+# 作業内容の選択肢
+TASK_OPTIONS = [
+    "メールチェック・その他作業",
+    "MTG(社内・社外)",
+    "移動",
+    "デザイン・制作作業"
+]
+
 # SlackユーザーIDからNotionメンバーIDを取得
 def get_notion_member_id(slack_user_id):
     results = notion.databases.query(
@@ -30,6 +38,19 @@ def get_notion_member_id(slack_user_id):
     if results["results"]:
         return results["results"][0]["id"]
     return None
+
+# プロジェクト一覧をNotionから取得
+def get_project_options():
+    results = notion.databases.query(
+        database_id=PROJECT_DB_ID,
+        filter={"property": "ステータス", "select": {"equals": "進行中"}}
+    )
+    options = []
+    for page in results["results"]:
+        name = page["properties"]["プロジェクト名"]["title"]
+        if name:
+            options.append(name[0]["text"]["content"])
+    return options
 
 # プロジェクト名からNotionプロジェクトIDを取得
 def get_notion_project_id(project_name):
@@ -86,7 +107,6 @@ def handle_taikin(ack, body, client):
         )
         return
 
-    # 本日の出勤レコードを検索
     today = datetime.now().strftime("%Y-%m-%d")
     results = notion.databases.query(
         database_id=KINTAI_DB_ID,
@@ -117,33 +137,105 @@ def handle_taikin(ack, body, client):
         text=f"✅ <@{slack_user_id}> 退勤を記録しました（{datetime.now().strftime('%H:%M')}）お疲れ様でした！"
     )
 
-# /工数 コマンド（使い方：/工数 PJ名 作業内容 時間h）
+# /工数 コマンド（モーダル表示）
 @app.command("/工数")
 def handle_kosu(ack, body, client):
     ack()
     slack_user_id = body["user_id"]
-    text = body.get("text", "").strip()
 
-    # 入力パース（例：AAプロジェクト 設計書作成 2.5h）
-    match = re.match(r"(.+?)\s+(.+?)\s+([\d.]+)h?$", text)
-    if not match:
+    # プロジェクト一覧を取得
+    project_names = get_project_options()
+    if not project_names:
         client.chat_postMessage(
             channel=body["channel_id"],
-            text=f"<@{slack_user_id}> 入力形式が正しくありません。\n使い方：`/工数 プロジェクト名 作業内容 時間h`\n例：`/工数 AAプロジェクト 設計書作成 2.5h`"
+            text=f"<@{slack_user_id}> 進行中のプロジェクトが見つかりません。プロジェクトマスタを確認してください。"
         )
         return
 
-    project_name, task_name, hours = match.group(1), match.group(2), float(match.group(3))
-    now = datetime.now().isoformat()
+    project_options = [
+        {"text": {"type": "plain_text", "text": name}, "value": name}
+        for name in project_names
+    ]
+
+    task_options = [
+        {"text": {"type": "plain_text", "text": task}, "value": task}
+        for task in TASK_OPTIONS
+    ]
+
+    client.views_open(
+        trigger_id=body["trigger_id"],
+        view={
+            "type": "modal",
+            "callback_id": "kosu_modal",
+            "title": {"type": "plain_text", "text": "工数を入力"},
+            "submit": {"type": "plain_text", "text": "送信"},
+            "close": {"type": "plain_text", "text": "キャンセル"},
+            "private_metadata": body["channel_id"],
+            "blocks": [
+                {
+                    "type": "input",
+                    "block_id": "project_block",
+                    "label": {"type": "plain_text", "text": "プロジェクト"},
+                    "element": {
+                        "type": "static_select",
+                        "action_id": "project_select",
+                        "placeholder": {"type": "plain_text", "text": "プロジェクトを選択"},
+                        "options": project_options
+                    }
+                },
+                {
+                    "type": "input",
+                    "block_id": "task_block",
+                    "label": {"type": "plain_text", "text": "作業内容"},
+                    "element": {
+                        "type": "static_select",
+                        "action_id": "task_select",
+                        "placeholder": {"type": "plain_text", "text": "作業内容を選択"},
+                        "options": task_options
+                    }
+                },
+                {
+                    "type": "input",
+                    "block_id": "hours_block",
+                    "label": {"type": "plain_text", "text": "時間（例：2.5）"},
+                    "element": {
+                        "type": "plain_text_input",
+                        "action_id": "hours_input",
+                        "placeholder": {"type": "plain_text", "text": "時間を入力"}
+                    }
+                }
+            ]
+        }
+    )
+
+# モーダル送信後の処理
+@app.view("kosu_modal")
+def handle_kosu_modal(ack, body, client, view):
+    ack()
+    slack_user_id = body["user"]["id"]
+    channel_id = view["private_metadata"]
+
+    project_name = view["state"]["values"]["project_block"]["project_select"]["selected_option"]["value"]
+    task_name = view["state"]["values"]["task_block"]["task_select"]["selected_option"]["value"]
+    hours_str = view["state"]["values"]["hours_block"]["hours_input"]["value"]
+
+    try:
+        hours = float(hours_str)
+    except ValueError:
+        client.chat_postMessage(
+            channel=channel_id,
+            text=f"<@{slack_user_id}> 時間は数値で入力してください。例：2.5"
+        )
+        return
 
     member_id = get_notion_member_id(slack_user_id)
     project_id = get_notion_project_id(project_name)
 
     if not member_id:
-        client.chat_postMessage(channel=body["channel_id"], text=f"<@{slack_user_id}> メンバーマスタに登録されていません。")
+        client.chat_postMessage(channel=channel_id, text=f"<@{slack_user_id}> メンバーマスタに登録されていません。")
         return
     if not project_id:
-        client.chat_postMessage(channel=body["channel_id"], text=f"<@{slack_user_id}> プロジェクト「{project_name}」が見つかりません。プロジェクトマスタを確認してください。")
+        client.chat_postMessage(channel=channel_id, text=f"<@{slack_user_id}> プロジェクト「{project_name}」が見つかりません。")
         return
 
     end_time = datetime.now()
@@ -152,7 +244,7 @@ def handle_kosu(ack, body, client):
     notion.pages.create(
         parent={"database_id": KOSU_DB_ID},
         properties={
-            "名前": {"title": [{"text": {"content": f"{body['user_name']}_{datetime.now().strftime('%Y-%m-%d')}_{task_name}"}}]},
+            "名前": {"title": [{"text": {"content": f"{body['user']['username']}_{datetime.now().strftime('%Y-%m-%d')}_{task_name}"}}]},
             "メンバー": {"relation": [{"id": member_id}]},
             "プロジェクト": {"relation": [{"id": project_id}]},
             "作業内容": {"rich_text": [{"text": {"content": task_name}}]},
@@ -161,7 +253,7 @@ def handle_kosu(ack, body, client):
         }
     )
     client.chat_postMessage(
-        channel=body["channel_id"],
+        channel=channel_id,
         text=f"✅ <@{slack_user_id}> 工数を記録しました\nPJ：{project_name} ／ 作業：{task_name} ／ {hours}時間"
     )
 
