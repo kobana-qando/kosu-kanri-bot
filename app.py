@@ -42,8 +42,7 @@ def get_notion_member_id(slack_user_id):
 # プロジェクト一覧をNotionから取得
 def get_project_options():
     results = notion.databases.query(
-        database_id=PROJECT_DB_ID,
-        filter={"property": "ステータス", "select": {"equals": "進行中"}}
+        database_id=PROJECT_DB_ID
     )
     options = []
     for page in results["results"]:
